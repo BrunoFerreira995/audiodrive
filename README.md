@@ -1,14 +1,31 @@
 # Audio32 Driver for macOS
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Audio32 0.2.0](https://img.shields.io/badge/Audio32-0.2.0-blue)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![CMake](https://img.shields.io/badge/build-CMake-informational)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-ready-lightgrey)
 
-Audio32 is a C++20 macOS audio library designed around a 32-bit floating-point pipeline, low-latency playback experiments, DSP processing, and CoreAudio integration.
+Audio32 is a C++20 static library for Float32 playback, capture and DSP. On macOS,
+it runs inside your application and uses CoreAudio for device access.
 
-The project is under active development. The README separates implemented library surfaces from planned production features to avoid implying that every professional-audio workflow is complete.
+[Build and install](#macos-quick-start) · [Verify the installation](#verify-the-installation) · [Buffer ownership](docs/design.md#buffer-ownership-and-transitions)
+
+## What's new in 0.2.0
+
+- Playback, recording, loopback and input capture transfer complete frames even when
+  a ring wraps or its capacity is not divisible by the channel count.
+- Recording and loopback can be drained or disabled during playback. Each has a
+  separate dropped-sample counter. The render callback never waits for a drain.
+- Changing channels or sample rate discards incompatible queued data. Changing
+  just the playback period preserves samples still in the ring.
+- AudioQueue startup rejects undersized buffers and reports enqueue failures
+  through `lastBackendError()`. A subsequent `start()` can retry.
+
+**Upgrading from 0.1.x:** rebuild and relink applications with the new headers
+and both static libraries from the same installation. The driver and capture
+classes have changed layout.
 
 ## Design Goals
 
@@ -28,8 +45,8 @@ The project is under active development. The README separates implemented librar
 - Low-latency-oriented architecture
 - Multi-channel support up to 32 channels
 - CoreAudio `AudioQueue` output backend
-- Thread-safe buffer primitives
-- SIMD gain/limiter hot path with scalar fallback
+- Single-producer / single-consumer (SPSC) rings with frame-aligned I/O
+- Standalone ARM NEON gain/limiter helper with scalar fallback
 - Modular architecture
 - CMake build, example program, and tests
 
@@ -42,60 +59,48 @@ The project is under active development. The README separates implemented librar
 
 ## Supported Platforms
 
-Current:
-
-- macOS 14+
-- Apple Silicon and Intel Macs supported by the active CMake toolchain
-- Linux ALSA and Windows WASAPI implementations (device validation pending)
-
-Future:
-
-- JACK-compatible workflows
+| Platform | Backend | Status |
+|----------|---------|--------|
+| macOS 14+ | AudioQueue (default output), native AudioUnit | Library tested locally on Apple Silicon |
+| Linux | ALSA via miniaudio | Device validation pending |
+| Windows | WASAPI via miniaudio | Device ID conversion blocks the MinGW build |
 
 ## Architecture
 
 ```text
-Application
-      |
-      v
-Audio32 API
-      |
-      v
-Audio Engine
-      |
-      +--------------+
-      |              |
-      v              v
-Mixer          DSP Engine
-      |              |
-      +------+-------+
-             v
-      Audio Buffer
-         (1 MB)
-             v
-     CoreAudio Driver
-             v
-       Audio Hardware
+Application -> optional Mixer -> AudioDriver::write() -> playback ring
+                                                              |
+                                                      render callback
+                                                              |
+                                                       DspEngine::process()
+                                                              |
+                                +-----------------------------+-----------------+
+                                v                             v                 v
+                          device output                recording ring     loopback ring
+
+Physical input -> AudioInputCapture -> input ring -> application
 ```
 
 ## Internal Buffer
 
-The driver uses a configurable internal processing buffer.
+`AudioDriver(bufferBytes)` preallocates three independent rings: playback,
+recording and loopback. The capacity in bytes applies to **each** ring and is
+independent of the render period.
 
 Default configuration:
 
 | Parameter | Value |
 |-----------|-------|
-| Buffer Size | 1 MB |
+| Ring capacity | 1 MiB (262,144 Float32 samples) per ring |
 | Sample Format | Float32 |
-| Channels | 1+ interleaved channels (up to 32) |
-| Sample Rate | Configurable |
+| Channels | 2 interleaved (configurable from 1 to 32) |
+| Sample Rate | 48 kHz (configurable from 8 to 384 kHz) |
+| Playback period | 128 frames |
 
 ## Playback Buffer Sizes
 
-Both the `AudioQueue` and native backends use the configured period size for every
-render callback. All seven presets are supported; the latency column is the period
-of a single buffer at 48 kHz.
+The seven presets specify the requested application block size. The device can
+use a different hardware period. The table shows one block at 48 kHz.
 
 | Buffer | Period at 48 kHz | Typical application |
 |--------|------------------|---------------------|
@@ -123,8 +128,11 @@ Current support:
 - Interleaved `Float32` samples for the main driver API
 - PCM 16-bit, 24-bit, and 32-bit conversion to `Float32`
 - Float64 conversion to `Float32`
-- LPCM WAV, AIFF, and CAF decoding to interleaved `Float32`
+- LPCM WAV decoding to interleaved `Float32`
 - MP3 and FLAC decoding via pinned miniaudio
+
+AIFF and CAF readers are experimental: AIFF sample-rate conversion and CAF
+byte order have known correctness issues.
 
 Planned:
 
@@ -138,12 +146,12 @@ Current:
 
 - Built-in Neutral, Voice, Room, and Echo presets with versioned effect-chain serialization
 - Gain control
-- Limiter
+- Hard output ceiling applied per sample
 - Stereo mixing
 - Channel routing
-- FFT magnitude analysis
+- Offline magnitude spectrum via direct DFT
 - Three-band biquad EQ with low/high shelves and a parametric mid band
-- Stereo-linked soft-knee compressor with attack and release
+- Stereo-linked soft-knee peak compressor with attack and release
 - Damped comb/all-pass reverb with independent channel tails
 - Fractional delay with feedback and smoothed delay-time changes
 
@@ -155,53 +163,24 @@ Planned:
 
 See [DSP configuration and processing contract](docs/dsp.md) for parameter ranges, lifecycle, and validation limits.
 
-## Thread Model
-
-```text
-Main Thread
-      |
-      v
-Control Thread
-      |
-      v
-Real-Time Audio Thread
-      |
-      v
-CoreAudio Callback
-```
-
-The real-time thread avoids:
-
-- Dynamic memory allocation
-- Locks
-- Exceptions
-- Blocking I/O
-
-## Memory Management
-
-```text
-+-------------------------+
-| Audio Buffer Pool       |
-+-------------------------+
-
-1 MB Circular Buffer
-
-Read Pointer
-Write Pointer
-
-Lock-Free
-```
-
-The circular buffer is intended for single-producer / single-consumer audio flow.
-
 ## Thread Safety
 
 | Component | Status |
 |-----------|--------|
-| `AudioBuffer` | Lock-free SPSC buffer for audio sample movement |
-| `AudioDriver` | Safe for basic control and write flow; avoid mutating DSP settings from the render callback |
-| `DspEngine` | Real-time-friendly during `process()` after effect state has been configured |
+| `AudioBuffer` | One producer writes; one consumer reads and may discard published samples with `clear()` |
+| `AudioDriver` | Serialize lifecycle and format changes on one control thread. One producer may call `write()` concurrently. |
+| `DspEngine` | Configure with exclusive access; `process()` runs on the render thread |
 | `CoreAudioBackend` | Owns backend lifecycle state and render callback handoff |
+
+`write()` returns a count of **samples**. In stereo, a successful write of
+128 frames returns 256. Handle short writes and coordinate the producer's source
+format with the control thread. `AudioBuffer::readInterleaved()` fills any
+unused part of the destination with silence.
+
+Recording and loopback can be toggled and drained during playback from non-real-time
+threads. Disabling a capture discards its unread samples; drain first to keep them.
+`recordingDroppedSamples()` and `loopbackDroppedSamples()` count samples lost
+to overflow. A new session or a format change resets the corresponding count.
 
 ## Performance Targets
 
@@ -220,107 +199,82 @@ At 48 kHz stereo with all effects enabled, the recorded Apple M4 run measured
 6.625 µs p99 for 128 frames (2,666.67 µs buffer period). Results depend on hardware,
 scheduler load, compiler, and build configuration.
 
-## Build
-
-Requirements:
-
-- macOS 14+
-- Clang
-- CMake 3.25+
-- Xcode Command Line Tools
-
 ## macOS Quick Start
 
-Step 1: Install requirements:
+Requirements: macOS 14+, a C++20 compiler and CMake 3.25+. Install the Xcode
+Command Line Tools and CMake if needed:
 
 ```bash
 xcode-select --install
 brew install cmake
 ```
 
-Step 2: Build:
+From the repository root, build and test the Release configuration:
 
 ```bash
-cmake -S . -B build
-cmake --build build -j8
-```
-
-If an existing build cache refers to a former project location, regenerate it:
-
-```bash
-cmake --fresh -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
-```
-
-Release build:
-
-```bash
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release -j8
-```
-
-Debug build:
-
-```bash
-cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
-cmake --build build-debug -j8
-```
-
-Step 3: Run:
-
-```bash
 ctest --test-dir build --output-on-failure
-./build/audio32_example
 ```
 
-Step 4: Install on macOS:
+If you moved the checkout, add `--fresh` to the configure command. The default
+macOS build runs seven CTest suites, including concurrent capture transitions
+and AudioQueue error recovery with a simulated queue. For sanitizer builds,
+see [local sanitizer and stress tests](docs/benchmarks.md#local-sanitizers-and-stress).
 
-```bash
-cmake --install build --prefix /usr/local
-```
-
-If `/usr/local` requires administrator access:
-
-```bash
-sudo cmake --install build --prefix /usr/local
-```
-
-To install without administrator access:
+Install or upgrade for the current user:
 
 ```bash
 cmake --install build --prefix "$HOME/.local"
 ```
 
-## Example
+For a system-wide installation, use `/usr/local` instead:
+
+```bash
+sudo cmake --install build --prefix /usr/local
+```
+
+The install target provides `include/audio32/*.hpp`, `lib/libaudio32.a` and
+`lib/libaudio32_miniaudio.a` under the chosen prefix. The standalone example,
+diagnostic tools and optional JUCE plugin are separate build targets.
+
+## Verify the installation
+
+Save this as `audio32_check.cpp`. It checks the installed version and a
+three-channel write without opening a device. A ring with seven sample slots
+can accept two complete frames.
 
 ```cpp
-#include "audio_driver.hpp"
+#include <audio32/audio_driver.hpp>
+#include <audio32/version.hpp>
 
-#include <chrono>
-#include <cmath>
-#include <numbers>
-#include <thread>
-#include <vector>
+#include <array>
+#include <iostream>
 
-audio32::AudioDriver driver;
-
-driver.setSampleRate(48000.0);
-driver.setChannels(2);
-driver.initialize();
-
-std::vector<float> samples(48000 * 2);
-for (std::size_t frame = 0; frame < 48000; ++frame) {
-    const auto t = static_cast<float>(frame) / 48000.0F;
-    const auto sample = std::sin(2.0F * std::numbers::pi_v<float> * 440.0F * t);
-    samples[frame * 2] = sample;
-    samples[frame * 2 + 1] = sample;
+int main() {
+    audio32::AudioDriver driver(7 * sizeof(float));
+    driver.setChannels(3);
+    const std::array<float, 9> samples{};
+    const auto written = driver.write(samples);
+    std::cout << "Audio32 " << audio32::version << ": " << written << " samples\n";
+    return written == 6 && driver.recordingDroppedSamples() == 0 ? 0 : 1;
 }
-
-driver.write(samples);
-driver.start();
-std::this_thread::sleep_for(std::chrono::seconds(1));
-driver.stop();
 ```
+
+Set `prefix` to the installation you want to test:
+
+```bash
+prefix="$HOME/.local"
+c++ -std=c++20 -I"$prefix/include" audio32_check.cpp \
+    "$prefix/lib/libaudio32.a" "$prefix/lib/libaudio32_miniaudio.a" \
+    -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
+    -framework CoreFoundation -framework Metal -o audio32_check
+./audio32_check
+```
+
+Expected output: `Audio32 0.2.0: 6 samples`. For device playback, see
+[`examples/basic_playback.cpp`](examples/basic_playback.cpp) and run
+`./build/audio32_example` from the repository root.
 
 ## API Overview
 
@@ -333,14 +287,21 @@ Primary `AudioDriver` methods:
 - `setChannels()`
 - `setBufferSize()`
 - `setPeriodFrames()`
+- `periodFrames()`
+- `setOutputBackend()`
 - `setOutputDeviceUid()`
 - `write()`
+- `starvationCount()`
+- `underrunCount()`
+- `lastBackendError()`
 - `dsp()`
 - `mixer()`
 - `setRecordingEnabled()`
 - `takeRecordedSamples()`
+- `recordingDroppedSamples()`
 - `setLoopbackCaptureEnabled()`
 - `takeLoopbackSamples()`
+- `loopbackDroppedSamples()`
 
 Supporting modules:
 
@@ -357,29 +318,17 @@ Audio32/
 +-- include/   Public headers
 +-- src/       Library implementation
 +-- examples/  Basic playback example
-+-- tests/     CTest-based test executable
++-- tests/     CTest suites and audio fixtures
++-- plugins/   Optional JUCE AU/VST3 targets
++-- tools/     Hardware diagnostics and offline rendering
 +-- docs/      Design notes
 `-- build/     Generated local build output
 ```
 
-## Backend Status
-
-Current:
-
-- CoreAudio `AudioQueue` output on macOS
-- Native AudioUnit, ALSA, and WASAPI playback/capture
-
-Planned or research:
-
-- PulseAudio and JACK integration
-- Wider device and host compatibility validation
-
 ## Current Limitations
 
-- Native playback/capture use AudioUnit on macOS, ALSA on Linux, and WASAPI on Windows; hardware validation is currently macOS only.
-- The production macOS output path uses `AudioQueue`.
-- The main driver API processes interleaved `Float32` samples.
-- The optional JUCE AudioUnit plugin builds and passes a host test; DAW compatibility, signing, and notarization remain.
+- `starvationCount()` tracks short playback reads. `underrunCount()` tracks invalid or undersized AudioQueue buffers. Neither measures device-level dropouts.
+- The optional AU/VST3 plugin currently fails to compile against JUCE 8.0.12. The default library build does not require JUCE.
 - `AudioDriver` recording/loopback remain rendered-output capture; `AudioInputCapture` provides physical device input.
 - Metal, Bluetooth, and spatial audio support are capability/reporting boundaries, not full user-facing workflows.
 
@@ -407,7 +356,8 @@ Hardware validation and broader integrations remain separate milestones.
 ### Phase 3: Format and I/O Support
 
 - [x] Add integer PCM to `Float32` conversion
-- [x] Add WAV, AIFF, and CAF LPCM container decoding
+- [x] Add WAV LPCM decoding
+- [ ] Correct AIFF sample rates and CAF byte order and add reference tests
 - [x] Add rendered-output recording capture
 - [x] Add output loopback capture
 
@@ -443,7 +393,7 @@ See [implementation details and deployment evidence](docs/phase6.md).
 - [x] Add effect presets and versioned effect-chain serialization
 - [x] Implement a native CoreAudio AudioUnit render backend
 - [x] Add hardware input capture API
-- [x] Build an AudioUnit effect plugin with automation, editor, and host state
+- [ ] Restore the AudioUnit effect plugin build and host test with JUCE 8.0.12
 - [x] Add MP3 and FLAC compressed audio decoding
 - [x] Add ALSA and WASAPI native backend implementations
 - [ ] Validate native devices on Linux and Windows
@@ -455,21 +405,21 @@ See [implementation details and deployment evidence](docs/phase6.md).
 
 - [x] Add factory presets (Neutral, Voice, Room, Echo) to the AU plugin program list
 - [x] Add parameter units (dB, Hz, ms, s, %) and improved display formatting
-- [x] Implement a custom JUCE editor with grouped controls (EQ, Compressor, Reverb, Delay, Master) and meters
+- [ ] Finish the custom JUCE editor and connect live meters
 - [x] Add global bypass parameter with proper host automation
 - [x] Integrate MIDI CC mapping via `MidiMapper` for the plugin (CC learn/assignment UI)
-- [x] Add latency reporting via `getLatencySamples()` where applicable
+- [ ] Report plugin latency using the JUCE `setLatencySamples()` API
 - [x] Support loading/saving `.chain` preset files from the plugin UI
-- [x] Expand AU host tests (parameter changes, mono/stereo, block sizes, state round-trip)
+- [ ] Validate AU parameter changes, mono/stereo, block sizes and state round-trip
 - [x] Add VST3 format support alongside AU
 - [x] Add `auval` and code signing/notarization scripts/workflows
 - [x] Optimize parameter change detection to avoid redundant DSP updates
 
 ### Phase 8: Real-time Safety, CI Hardening & Hardware Validation
 
-- [x] Add real-time audit: enforce no malloc/new/lock in render paths (RT-safety linter/check)
+- [x] Add a static audit for selected allocation and locking patterns
 - [x] Harden native_audio.cpp: null buffer checks, overflow protection, error propagation
-- [x] Fix device ID stability on Linux/Windows (use stable identifiers + re-enumeration)
+- [ ] Fix WASAPI ID conversion and validate stable device IDs on Linux and Windows
 - [x] Add strict CI gates (fail on sanitizer warnings) and RT audit in workflows
 - [ ] Unblock and fix hosted sanitizers/TSAN on all runners
 - [ ] Measure physical round-trip latency with loopback
@@ -488,7 +438,3 @@ See [implementation details and deployment evidence](docs/phase6.md).
 ## License
 
 MIT License
-
-## Path to 10/10
-
-See [detailed roadmap](docs/ROADMAP_10.md) focusing on real-time safety, physical latency validation, hosted CI, DSP improvements, and plugin distribution. All phases 1-8 complete with full test coverage, RT-safety audits, and distribution tooling.

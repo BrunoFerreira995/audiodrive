@@ -1,6 +1,9 @@
+#include "audio_driver.hpp"
 #include "buffer.hpp"
 #include "dsp.hpp"
+#include "input_capture.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <iostream>
@@ -9,7 +12,69 @@
 #include <thread>
 #include <vector>
 
+namespace {
+void stressDiscard() {
+    audio32::AudioBuffer ring(31 * sizeof(float));
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (int i = 1; i <= 50000; ++i) {
+            const auto value = static_cast<float>(i);
+            const std::array frame{value, -value, value};
+            while (!ring.writeInterleaved(frame, 3)) std::this_thread::yield();
+        }
+        done.store(true);
+    });
+
+    bool valid = true;
+    float last = 0;
+    unsigned iteration = 0;
+    while (!done.load() || ring.availableRead()) {
+        if (++iteration % 7 == 0) ring.clear();
+        std::array<float, 11> samples{};
+        const auto n = ring.readInterleaved(samples, 3);
+        if (n % 3 || n > 9) valid = false;
+        for (std::size_t i = 0; i + 2 < n; i += 3) {
+            if (samples[i] <= last || samples[i + 1] != -samples[i] || samples[i + 2] != samples[i]) valid = false;
+            last = samples[i];
+        }
+        if (!n) std::this_thread::yield();
+    }
+    producer.join();
+    if (!valid || ring.availableWrite() != 31) throw std::runtime_error("concurrent discard tore or replayed a frame");
+}
+
+void stressFormatChanges() {
+    audio32::AudioDriver driver(61 * sizeof(float));
+    driver.setSampleRate(8000);
+    audio32::AudioInputCapture input;
+    std::atomic<bool> done{false}, failed{false};
+    std::thread io([&] {
+        std::array<float, 61> block{};
+        while (!done.load()) {
+            const auto n = driver.write(block);
+            if (n != 0 && n != 60) failed = true;
+            block.fill(1);
+            if (input.read(block) != 0 || std::any_of(block.begin(), block.end(), [](float x) { return x != 0; })) {
+                failed = true;
+            }
+        }
+    });
+    for (unsigned i = 0; i < 100; ++i) {
+        const auto channels = 2 + i % 2;
+        driver.setChannels(channels);
+        // An invalid rate exercises teardown/reconfiguration without opening hardware.
+        if (input.initialize(0, channels)) failed = true;
+    }
+    done = true;
+    io.join();
+    driver.setChannels(1);
+    if (failed || driver.write(std::array<float, 61>{}) != 61) throw std::runtime_error("format change retained samples");
+}
+} // namespace
+
 int main() {
+    stressDiscard();
+    stressFormatChanges();
     // A deliberately small, non-power-of-two ring forces repeated wraparound.
     audio32::AudioBuffer ring(1031*sizeof(float));
     constexpr std::size_t count=1000000;

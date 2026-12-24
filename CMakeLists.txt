@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(Audio32
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "High-performance 32-bit audio driver for macOS"
     LANGUAGES C CXX)
 
@@ -51,9 +51,11 @@ target_include_directories(audio32_miniaudio PUBLIC ${PROJECT_SOURCE_DIR}/third_
 set_target_properties(audio32_miniaudio audio32 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(audio32 PRIVATE audio32_miniaudio ${CMAKE_DL_LIBS})
 
+configure_file(include/version.hpp.in generated/audio32/version.hpp @ONLY)
 target_include_directories(audio32
     PUBLIC
-        ${PROJECT_SOURCE_DIR}/include)
+        ${PROJECT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 if(APPLE)
     target_link_libraries(audio32
@@ -96,6 +98,13 @@ target_link_libraries(audio32_stress_tests PRIVATE audio32 Threads::Threads)
 add_test(NAME audio32_stress_tests COMMAND audio32_stress_tests)
 set_tests_properties(audio32_stress_tests PROPERTIES LABELS "stress" TIMEOUT 120)
 
+if(APPLE)
+    add_executable(audio32_queue_tests tests/audioqueue_tests.cpp)
+    target_link_libraries(audio32_queue_tests PRIVATE audio32 Threads::Threads)
+    add_test(NAME audio32_queue_tests COMMAND audio32_queue_tests)
+    set_tests_properties(audio32_queue_tests PROPERTIES LABELS "stress" TIMEOUT 120)
+endif()
+
 # Keep existing assertion-based tests active in Release builds too.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(audio32_tests PRIVATE -UNDEBUG)
@@ -116,6 +125,8 @@ install(TARGETS audio32 audio32_miniaudio
 install(DIRECTORY include/
     DESTINATION include/audio32
     FILES_MATCHING PATTERN "*.hpp")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/audio32/version.hpp"
+    DESTINATION include/audio32)
 
 option(AUDIO32_BUILD_AU_PLUGIN "Build the optional JUCE AudioUnit effect plugin" OFF)
 if(AUDIO32_BUILD_AU_PLUGIN)

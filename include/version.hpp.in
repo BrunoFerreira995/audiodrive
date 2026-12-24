@@ -1,0 +1,7 @@
+#pragma once
+
+namespace audio32 {
+
+inline constexpr char version[] = "@PROJECT_VERSION@";
+
+} // namespace audio32

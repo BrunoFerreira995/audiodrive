@@ -79,6 +79,43 @@ int main() {
     }
 
     {
+        // An odd capacity must not split a three-channel frame at either end.
+        audio32::AudioBuffer buffer(7 * sizeof(float));
+        const std::vector<float> samples{1, 2, 3, 4, 5, 6, 7, 8};
+        assert(buffer.writeInterleaved(samples, 3) == 6);
+        assert(buffer.writeInterleaved(samples, 3) == 0);
+        std::vector<float> output(4, -1);
+        assert(buffer.readInterleaved(output, 3) == 3);
+        assert((output == std::vector<float>{1, 2, 3, 0}));
+        assert(buffer.writeInterleaved(samples, 3) == 3);
+        output.assign(8, -1);
+        assert(buffer.readInterleaved(output, 3) == 6);
+        assert((output == std::vector<float>{4, 5, 6, 1, 2, 3, 0, 0}));
+        assert(buffer.writeInterleaved(samples, 0) == 0);
+        assert(buffer.writeInterleaved(samples, 3) == 6);
+        assert(buffer.readInterleaved(output, 0) == 0);
+        assert(output == std::vector<float>(8, 0));
+        assert(buffer.availableRead() == 6);
+        buffer.clear();
+        assert(buffer.availableRead() == 0 && buffer.availableWrite() == 7);
+    }
+
+    {
+        audio32::AudioDriver driver(6 * sizeof(float));
+        const std::vector<float> block(6, 0.125F);
+        assert(driver.write(block) == 6);
+        driver.setPeriodFrames(256);
+        driver.setChannels(2);
+        driver.setSampleRate(48000);
+        assert(driver.initialize());
+        assert(driver.write(block) == 0);
+        driver.setChannels(3);
+        assert(driver.write(block) == 6);
+        driver.setSampleRate(44100);
+        assert(driver.write(block) == 6);
+    }
+
+    {
         audio32::DspEngine dsp;
         dsp.setGain(2.0F);
         dsp.setLimiterCeiling(0.75F);
@@ -183,6 +220,10 @@ int main() {
         assert(!backend.isRunning());
         assert(backend.underrunCount() == 0);
         assert(backend.lastError() == 0);
+        const auto render = [](float*, std::uint32_t, std::uint32_t) {};
+        assert(!backend.initialize(48000.0, 0, render));
+        assert(!backend.initialize(48000.0, 33, render));
+        assert(!backend.start());
     }
 
     {

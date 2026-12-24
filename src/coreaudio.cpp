@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -23,6 +22,7 @@ struct CoreAudioBackend::Impl {
     AudioQueueRef queue = nullptr;
     std::array<AudioQueueBufferRef, bufferCount> buffers{};
     AudioStreamBasicDescription streamDescription{};
+    OSStatus renderAndEnqueue(AudioQueueRef outputQueue, AudioQueueBufferRef buffer);
 #endif
     NativeAudioBackend native;
 #ifdef __APPLE__
@@ -54,10 +54,16 @@ CoreAudioBackend::~CoreAudioBackend() {
 bool CoreAudioBackend::initialize(double sampleRate, std::uint32_t channels, RenderCallback callback) {
     stop();
     impl_->sampleRate = sampleRate;
-    impl_->channels = std::max<std::uint32_t>(1, channels);
-    impl_->callback = std::move(callback);
+    impl_->channels = channels;
     underruns_.store(0, std::memory_order_release);
     lastError_.store(0, std::memory_order_release);
+    // Bound the frame size before calculating AudioQueue's 32-bit byte counts.
+    if (channels == 0 || channels > 32) {
+        impl_->callback = {};
+        lastError_.store(-1, std::memory_order_release);
+        return false;
+    }
+    impl_->callback = std::move(callback);
     return static_cast<bool>(impl_->callback);
 }
 
@@ -106,23 +112,21 @@ bool configureOutputDevice(AudioQueueRef queue, const std::string& outputDeviceU
 #endif
 
 #ifdef __APPLE__
+OSStatus CoreAudioBackend::Impl::renderAndEnqueue(AudioQueueRef outputQueue, AudioQueueBufferRef buffer) {
+    const auto byteSize = static_cast<std::uint32_t>(periodFrames * channels * sizeof(float));
+    if (!buffer || !buffer->mAudioData || buffer->mAudioDataBytesCapacity < byteSize) {
+        underruns->fetch_add(1, std::memory_order_relaxed);
+        return kAudioQueueErr_InvalidBuffer;
+    }
+    callback(static_cast<float*>(buffer->mAudioData), periodFrames, channels);
+    buffer->mAudioDataByteSize = byteSize;
+    return AudioQueueEnqueueBuffer(outputQueue, buffer, 0, nullptr);
+}
+
 void CoreAudioBackend::handleOutputBuffer(void* userData, AudioQueueRef queue, AudioQueueBufferRef buffer) {
     auto* impl = static_cast<Impl*>(userData);
-    const auto channels = impl->channels;
-    const auto frames = impl->periodFrames;
-    const auto byteSize = static_cast<std::uint32_t>(frames * channels * sizeof(float));
-
-    if (buffer->mAudioDataBytesCapacity < byteSize) {
-        impl->underruns->fetch_add(1, std::memory_order_acq_rel);
-        std::memset(buffer->mAudioData, 0, buffer->mAudioDataBytesCapacity);
-        buffer->mAudioDataByteSize = buffer->mAudioDataBytesCapacity;
-    } else {
-        auto* output = static_cast<float*>(buffer->mAudioData);
-        impl->callback(output, frames, channels);
-        buffer->mAudioDataByteSize = byteSize;
-    }
-
-    const auto status = AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
+    if (!impl->running->load(std::memory_order_acquire)) return;
+    const auto status = impl->renderAndEnqueue(queue, buffer);
     if (status != noErr) {
         setError(*impl->lastError, status);
         impl->running->store(false, std::memory_order_release);
@@ -144,12 +148,12 @@ bool CoreAudioBackend::start() {
     }
 #ifndef __APPLE__
     lastError_.store(-1); return false;
-#endif
-
-#ifdef __APPLE__
+#else
+    // An asynchronous enqueue error can leave a stopped queue to dispose on retry.
     if (impl_->queue != nullptr) {
-        return running_.load(std::memory_order_acquire);
+        stop();
     }
+    lastError_.store(noErr, std::memory_order_release);
 
     impl_->streamDescription = {};
     impl_->streamDescription.mSampleRate = impl_->sampleRate;
@@ -181,20 +185,31 @@ bool CoreAudioBackend::start() {
             stop();
             return false;
         }
-
-        handleOutputBuffer(impl_, impl_->queue, buffer);
+    }
+    for (auto* buffer : impl_->buffers) {
+        status = impl_->renderAndEnqueue(impl_->queue, buffer);
+        if (status != noErr) {
+            setError(lastError_, status);
+            stop();
+            return false;
+        }
     }
 
+    // AudioQueue may call back before AudioQueueStart returns. Never overwrite
+    // an error reported by that callback with a successful running state.
+    running_.store(true, std::memory_order_release);
     status = AudioQueueStart(impl_->queue, nullptr);
     if (status != noErr) {
         setError(lastError_, status);
         stop();
         return false;
     }
-#endif
-
-    running_.store(true, std::memory_order_release);
+    if (!running_.load(std::memory_order_acquire)) {
+        stop();
+        return false;
+    }
     return true;
+#endif
 }
 
 void CoreAudioBackend::stop() {

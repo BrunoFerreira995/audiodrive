@@ -4,7 +4,7 @@
 #include <atomic>
 #include <span>
 namespace audio32 {
-// One control-thread consumer; the device callback is the sole producer.
+// One reader; the device callback is the sole producer. Serialize lifecycle calls.
 class AudioInputCapture {
 public:
     explicit AudioInputCapture(std::size_t capacityBytes=1024*1024);
@@ -19,6 +19,7 @@ public:
 private:
     std::uint32_t channels_{1};
     AudioBuffer buffer_;
+    detail::BufferEndpoint reads_;
     std::atomic<std::uint64_t> dropped_{0};
     NativeAudioBackend backend_;
 };
